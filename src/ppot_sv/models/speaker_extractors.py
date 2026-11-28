@@ -20,14 +20,13 @@ def _shrunk_std(
 class FrozenSpeechBrainECAPA(nn.Module):
     """Frozen SpeechBrain ECAPA-TDNN.
 
-    Exposes pre-pooling MFA frames (1536-dim, 100 Hz), the ASP global std, the official
-    L2-normalized embedding (192-dim) and the frozen asp_bn -> fc head for state means.
+    Exposes pre-pooling MFA frames (100 Hz; width read from the checkpoint, 3072 for
+    spkrec-ecapa-voxceleb), the ASP global std, the official L2-normalized embedding (192-dim)
+    and the frozen asp_bn -> fc head for state means.
     """
 
     name = "ecapa"
     frame_rate = 100
-    frame_dim = 1536
-    emb_dim = 192
 
     def __init__(self, device: str = "cuda", savedir: str | None = None):
         super().__init__()
@@ -42,10 +41,13 @@ class FrozenSpeechBrainECAPA(nn.Module):
         for p in self.classifier.parameters():
             p.requires_grad_(False)
         self.device = device
+        emb_model = self.classifier.mods.embedding_model
+        self.frame_dim = emb_model.asp_bn.norm.num_features // 2
+        self.emb_dim = emb_model.fc.conv.out_channels
 
     @torch.inference_mode()
     def extract_frames_and_global(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """wav: [1, N] 16 kHz float32. Returns mfa_frames [T, 1536], global_std [1536], global_emb [192]."""
+        """wav: [1, N] 16 kHz float32. Returns mfa_frames [T, D_f], global_std [D_f], global_emb [D]."""
         wav = wav.to(self.device).float()
         mods = self.classifier.mods
         lens = torch.ones(wav.shape[0], device=self.device)
@@ -86,7 +88,7 @@ class FrozenSpeechBrainECAPA(nn.Module):
         state_counts: torch.Tensor | None = None,
         shrinkage_beta: float = 10.0,
     ) -> torch.Tensor:
-        """state_means [M, 1536] -> unnormalized state embeddings [M, 192]."""
+        """state_means [M, D_f] -> unnormalized state embeddings [M, D]."""
         emb_model = self.classifier.mods.embedding_model
         state_means = state_means.to(self.device).float()
         std_rep = global_std.to(self.device).float().unsqueeze(0).expand_as(state_means)

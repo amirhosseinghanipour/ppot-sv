@@ -11,6 +11,50 @@ def _log_marginal(m: torch.Tensor) -> torch.Tensor:
     return torch.where(m > 0, m.clamp_min(1e-12).log(), torch.full_like(m, NEG_INF))
 
 
+def eps_schedule(eps: float, n_iters: int, eps_start: float = 1.0, anneal: bool = True) -> list[float]:
+    """Geometric epsilon-scaling from eps_start to eps over the first half of the iterations."""
+    if not anneal or eps >= eps_start or n_iters < 2:
+        return [eps] * n_iters
+    n_anneal = n_iters // 2
+    q = (eps / eps_start) ** (1.0 / n_anneal)
+    return [eps_start * q ** (k + 1) for k in range(n_anneal)] + [eps] * (n_iters - n_anneal)
+
+
+def _sinkhorn(
+    C: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    eps: float,
+    n_iters: int,
+    rho: float | None = None,
+    anneal: bool = True,
+) -> torch.Tensor:
+    """Batched log-domain Sinkhorn on dual potentials (f, g) with epsilon-scaling, in float32.
+
+    C: [B, n, m], a: [B, n], b: [B, m]. rho=None is balanced OT; otherwise KL-relaxed marginals.
+    Zero-mass entries are excluded exactly. Returns the plan [B, n, m].
+    """
+    C, a, b = C.float(), a.float(), b.float()
+    act_a, act_b = a > 0, b > 0
+    log_a, log_b = _log_marginal(a), _log_marginal(b)
+    f = torch.zeros_like(a)
+    g = torch.zeros_like(b)
+    neg = torch.tensor(NEG_INF, device=a.device, dtype=torch.float32)
+    for e in eps_schedule(eps, n_iters, anneal=anneal):
+        k = 1.0 if rho is None else rho / (rho + e)
+        f = k * e * (log_a - torch.logsumexp((g.unsqueeze(1) - C) / e, dim=2))
+        f = torch.where(act_a, f, neg)
+        g = k * e * (log_b - torch.logsumexp((f.unsqueeze(2) - C) / e, dim=1))
+        g = torch.where(act_b, g, neg)
+    gamma = ((f.unsqueeze(2) + g.unsqueeze(1) - C) / eps).exp()
+    return gamma * act_a.unsqueeze(2) * act_b.unsqueeze(1)
+
+
+def _batch_cost(C_cost: torch.Tensor, B: int) -> torch.Tensor:
+    C = C_cost.float()
+    return C.unsqueeze(0).expand(B, *C.shape) if C.dim() == 2 else C
+
+
 def dustbin_pot_batched(
     C_cost: torch.Tensor,
     m_e: torch.Tensor,
@@ -18,6 +62,7 @@ def dustbin_pot_batched(
     tau: float = 0.35,
     eps: float = 0.03,
     n_iters: int = 40,
+    anneal: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Entropic cost-thresholded partial OT via a zero-cost virtual dustbin.
 
@@ -27,36 +72,14 @@ def dustbin_pot_batched(
     """
     B, K = m_e.shape
     device = m_e.device
-    m_e = m_e.float()
-    m_t = m_t.float()
-
-    if C_cost.dim() == 2:
-        C_batch = C_cost.float().unsqueeze(0).expand(B, K, K)
-    else:
-        C_batch = C_cost.float()
-
+    m_e, m_t = m_e.float(), m_t.float()
     C_aug = torch.full((B, K + 1, K + 1), 0.5 * tau, device=device, dtype=torch.float32)
-    C_aug[:, :K, :K] = C_batch
+    C_aug[:, :K, :K] = _batch_cost(C_cost, B)
     C_aug[:, K, K] = 0.0
-    log_K = -C_aug / eps
-
     ones = torch.ones((B, 1), device=device, dtype=torch.float32)
-    a = torch.cat([m_e, ones], dim=1)
-    b = torch.cat([m_t, ones], dim=1)
-    log_a = _log_marginal(a)
-    log_b = _log_marginal(b)
-
-    u = torch.zeros_like(log_a)
-    v = torch.zeros_like(log_b)
-    for _ in range(n_iters):
-        u = log_a - torch.logsumexp(log_K + v.unsqueeze(1), dim=2)
-        v = log_b - torch.logsumexp(log_K + u.unsqueeze(2), dim=1)
-
-    log_gamma_aug = u.unsqueeze(2) + log_K + v.unsqueeze(1)
-    gamma = log_gamma_aug[:, :K, :K].exp()
-    gamma = gamma * (m_e > 0).unsqueeze(2) * (m_t > 0).unsqueeze(1)
-    omega = gamma.sum(dim=(1, 2))
-    return gamma, omega
+    gamma_aug = _sinkhorn(C_aug, torch.cat([m_e, ones], 1), torch.cat([m_t, ones], 1), eps, n_iters, anneal=anneal)
+    gamma = gamma_aug[:, :K, :K]
+    return gamma, gamma.sum(dim=(1, 2))
 
 
 def balanced_ot_batched(
@@ -65,32 +88,11 @@ def balanced_ot_batched(
     m_t: torch.Tensor,
     eps: float = 0.03,
     n_iters: int = 40,
+    anneal: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Balanced log-domain Sinkhorn (no dustbin, all mass transported)."""
-    m_e, m_t = m_e.float(), m_t.float()
-    log_K = (-C_cost.float() / eps).unsqueeze(0) if C_cost.dim() == 2 else (-C_cost.float() / eps)
-
-    log_a = _log_marginal(m_e)
-    log_b = _log_marginal(m_t)
-
-    u = torch.zeros_like(log_a)
-    v = torch.zeros_like(log_b)
-    for _ in range(n_iters):
-        u = torch.where(
-            m_e > 0,
-            log_a - torch.logsumexp(log_K + v.unsqueeze(1), dim=2),
-            torch.full_like(u, NEG_INF),
-        )
-        v = torch.where(
-            m_t > 0,
-            log_b - torch.logsumexp(log_K + u.unsqueeze(2), dim=1),
-            torch.full_like(v, NEG_INF),
-        )
-
-    gamma = (u.unsqueeze(2) + log_K + v.unsqueeze(1)).exp()
-    gamma = gamma * (m_e > 0).unsqueeze(2) * (m_t > 0).unsqueeze(1)
-    omega = gamma.sum(dim=(1, 2))
-    return gamma, omega
+    gamma = _sinkhorn(_batch_cost(C_cost, m_e.shape[0]), m_e, m_t, eps, n_iters, anneal=anneal)
+    return gamma, gamma.sum(dim=(1, 2))
 
 
 def kl_uot_batched(
@@ -100,33 +102,11 @@ def kl_uot_batched(
     rho: float = 0.5,
     eps: float = 0.03,
     n_iters: int = 40,
+    anneal: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """KL-unbalanced log-domain Sinkhorn (Chizat et al., 2018)."""
-    m_e, m_t = m_e.float(), m_t.float()
-    log_K = (-C_cost.float() / eps).unsqueeze(0) if C_cost.dim() == 2 else (-C_cost.float() / eps)
-
-    log_a = _log_marginal(m_e)
-    log_b = _log_marginal(m_t)
-
-    scale = rho / (rho + eps)
-    u = torch.zeros_like(log_a)
-    v = torch.zeros_like(log_b)
-    for _ in range(n_iters):
-        u = torch.where(
-            m_e > 0,
-            scale * (log_a - torch.logsumexp(log_K + v.unsqueeze(1), dim=2)),
-            torch.full_like(u, NEG_INF),
-        )
-        v = torch.where(
-            m_t > 0,
-            scale * (log_b - torch.logsumexp(log_K + u.unsqueeze(2), dim=1)),
-            torch.full_like(v, NEG_INF),
-        )
-
-    gamma = (u.unsqueeze(2) + log_K + v.unsqueeze(1)).exp()
-    gamma = gamma * (m_e > 0).unsqueeze(2) * (m_t > 0).unsqueeze(1)
-    omega = gamma.sum(dim=(1, 2))
-    return gamma, omega
+    gamma = _sinkhorn(_batch_cost(C_cost, m_e.shape[0]), m_e, m_t, eps, n_iters, rho=rho, anneal=anneal)
+    return gamma, gamma.sum(dim=(1, 2))
 
 
 def score_trials(

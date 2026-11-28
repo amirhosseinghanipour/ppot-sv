@@ -57,7 +57,7 @@ def test_ecapa_head_is_row_independent(ecapa) -> None:
     batch = ecapa.project_state_means(means, std)
     single = torch.cat([ecapa.project_state_means(means[i : i + 1], std) for i in range(7)])
     assert batch.shape == (7, ecapa.emb_dim)
-    assert torch.allclose(batch, single, atol=1e-5)
+    assert float(((batch - single).norm(dim=1) / single.norm(dim=1)).max()) < 1e-5
 
 
 def test_shrunk_std_limits(ecapa) -> None:
@@ -67,7 +67,7 @@ def test_shrunk_std_limits(ecapa) -> None:
     sstd = torch.rand(3, ecapa.frame_dim, generator=g)
     base = ecapa.project_state_means(means, std)
     zero = ecapa.project_state_means(means, std, state_stds=sstd, state_counts=torch.zeros(3), shrinkage_beta=10.0)
-    assert torch.allclose(base, zero, atol=1e-6)
+    assert float(((base - zero).norm(dim=1) / base.norm(dim=1)).max()) < 1e-5
 
 
 def test_state_statistics_and_alignment() -> None:

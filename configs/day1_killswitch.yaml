@@ -38,7 +38,7 @@ conditions:
 
 scoring:
   K: 100
-  n_iters: 100
+  n_iters: 300
   batch_size: 2048
   default_tau_percentile: 25
   default_eps: 0.03
