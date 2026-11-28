@@ -19,6 +19,16 @@ TOL = 1e-5
 
 def find_wavs(cfg: dict, n: int) -> list[Path]:
     found: list[Path] = []
+    trials = Path(cfg["paths"].get("voxceleb1_trials", ""))
+    wav_root = Path(cfg["paths"].get("voxceleb1_wav", ""))
+    if trials.is_file() and wav_root.is_dir():
+        seen: list[str] = []
+        for line in trials.read_text().splitlines():
+            for u in line.split()[1:]:
+                if u not in seen:
+                    seen.append(u)
+            if len(seen) >= n:
+                return [wav_root / u for u in seen[:n]]
     for key, pat in (("voxceleb1_wav", "*.wav"), ("librispeech", "*.flac")):
         root = Path(cfg["paths"].get(key, ""))
         if root.is_dir():
