@@ -1,0 +1,58 @@
+tag: vox1_durations_ecapa_hubertL9_K100
+seed: 0
+device: cuda
+
+paths:
+  librispeech: data/LibriSpeech/train-clean-100
+  voxceleb1_wav: data/voxceleb1/wav
+  voxceleb1_trials: data/voxceleb1/veri_test2.txt
+  cache: cache
+  results: results
+
+speaker:
+  backbone: ecapa
+  shrinkage_beta: 10.0
+
+phonetic:
+  model: hubert_large
+  layer: 9
+  utt_cmvn: true
+
+codebook:
+  K: [100]
+  n_background: 2000
+  max_frames_per_utt: 400
+  n_iter: 50
+  n_min: 2
+
+data:
+  vad: true
+  crop_mode: random
+  dev_frac: 0.1
+  n_dev_target: 5000
+  n_dev_nontarget: 5000
+
+conditions:
+  - {name: full_vs_0.5s, enroll: null, test: 0.5}
+  - {name: full_vs_1.0s, enroll: null, test: 1.0}
+  - {name: full_vs_1.5s, enroll: null, test: 1.5}
+  - {name: full_vs_2.0s, enroll: null, test: 2.0}
+  - {name: full_vs_3.0s, enroll: null, test: 3.0}
+  - {name: full_vs_full, enroll: null, test: null}
+  - {name: 2.0s_vs_2.0s, enroll: 2.0, test: 2.0}
+
+scoring:
+  K: 100
+  n_iters: 100
+  batch_size: 2048
+  default_tau_percentile: 25
+  default_eps: 0.03
+  grid:
+    tau_percentile: [5, 10, 15, 20, 25, 30, 40, 50]
+    eps: [0.02, 0.03, 0.05]
+    kl_rho: [0.05, 0.1, 0.2, 0.5, 1.0]
+    speaker_tau: [0.4, 0.6, 0.8, 1.0, 1.2, 1.4]
+    alpha: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    gamma: [0.5, 1.0, 2.0]
+  n_bootstrap: 1000
+  p_target: 0.01
