@@ -340,6 +340,7 @@ def main() -> None:
     ap.add_argument("--backbones", nargs="*", default=None)
     ap.add_argument("--conditions", nargs="*", default=None)
     ap.add_argument("--tag", default=None)
+    ap.add_argument("--resume", action="store_true", help="skip backbone/condition pairs already in results.json")
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -356,13 +357,18 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     conds = [c for c in cfg["conditions"] if args.conditions is None or c["name"] in args.conditions]
     summary = {}
+    if args.resume and (out_dir / "results.json").exists():
+        summary = json.loads((out_dir / "results.json").read_text())
     for b in args.backbones or st["backbones"]:
+        conds_b = [c for c in conds if f"{b}/{c['name']}" not in summary]
+        if not conds_b:
+            continue
         cohort = None
         cp = Path(cfg["paths"]["cache"]) / "cohort" / f"{b}.pt"
         if cp.exists():
             cohort = torch.load(cp)
         loaded: dict[str, StateStatsCache] = {}
-        for cond in conds:
+        for cond in conds_b:
             for dkey in (condition_key(cond["enroll"]), condition_key(cond["test"])):
                 if dkey not in loaded:
                     loaded[dkey] = StateStatsCache(Path(cfg["paths"]["cache"]) / "stats" / corpus / b / cid / dkey, n_min=cfg["scoring"]["n_min"])
@@ -383,7 +389,7 @@ def main() -> None:
             del ev
             torch.cuda.empty_cache()
             for dkey in list(loaded):
-                if dkey not in {condition_key(c["enroll"]) for c in conds[conds.index(cond) + 1 :]} | {condition_key(c["test"]) for c in conds[conds.index(cond) + 1 :]}:
+                if dkey not in {condition_key(c["enroll"]) for c in conds_b[conds_b.index(cond) + 1 :]} | {condition_key(c["test"]) for c in conds_b[conds_b.index(cond) + 1 :]}:
                     del loaded[dkey]
     print(f"\nwrote {out_dir / 'results.json'}")
 

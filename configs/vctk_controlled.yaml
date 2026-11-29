@@ -42,6 +42,8 @@ stores:
     {ssl: hubert_large, layer: 9, cmvn: true, K: 50, backbones: [ecapa], durations: [null, 1.0, 1.5]}
   k200:
     {ssl: hubert_large, layer: 9, cmvn: true, K: 200, backbones: [ecapa], durations: [null, 1.0, 1.5]}
+  oracle:
+    {ssl: phone_oracle, layer: 0, cmvn: true, K: 388, backbones: [ecapa], durations: [null, 1.0, 1.5]}
 
 conditions:
   - {name: shared_text_full, list: shared_text, enroll: null, test: null}
@@ -54,7 +56,7 @@ conditions:
 scoring:
   n_min: 2
   n_iters: 300
-  batch_size: 2048
+  batch_size: 512
   repool_batch_size: 512
   gpu_budget_gb: 4.0
   asnorm_topk: 300

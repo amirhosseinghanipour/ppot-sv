@@ -65,3 +65,31 @@ class FrozenSSLPhoneticExtractor(nn.Module):
         """One forward pass; returns {(layer, utt_cmvn): z} for every configured layer."""
         hs = self._hidden(wav)
         return {(l, c): self._post(hs[l].squeeze(0).float(), c) for l in self.layers for c in cmvn}
+
+
+class FrozenPhoneOracle(nn.Module):
+    """Supervised phone oracle: a frozen CTC phone recognizer (wav2vec2 fine-tuned on espeak IPA phones).
+
+    extract_all() returns one-hot frame labels (argmax over non-blank phone tokens) at 50 Hz, so a codebook
+    with identity centroids and 0/1 cost assigns every frame to its recognized phone."""
+
+    def __init__(self, model_id: str = "facebook/wav2vec2-lv-60-espeak-cv-ft", device: str = "cuda", **_):
+        super().__init__()
+        from transformers import AutoModelForCTC, AutoProcessor
+
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = AutoModelForCTC.from_pretrained(model_id).to(device).eval()
+        vocab = self.processor.tokenizer.get_vocab()
+        special = {self.processor.tokenizer.pad_token, self.processor.tokenizer.unk_token, "<s>", "</s>", "|", " "}
+        self.phones = sorted((i, t) for t, i in vocab.items() if t not in special)
+        self.keep = torch.tensor([i for i, _ in self.phones], device=device)
+        self.K = len(self.phones)
+        self.device = device
+        self.layers = [0]
+
+    @torch.inference_mode()
+    def extract_all(self, wav: torch.Tensor, cmvn=(True,)) -> dict[tuple[int, bool], torch.Tensor]:
+        x = self.processor(wav.squeeze(0).cpu().numpy(), sampling_rate=16000, return_tensors="pt").input_values.to(self.device)
+        logits = self.model(x).logits.squeeze(0).float()[:, self.keep]
+        z = F.one_hot(logits.argmax(1), self.K).float()
+        return {(0, c): z for c in cmvn}

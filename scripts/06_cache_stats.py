@@ -10,7 +10,7 @@ import yaml
 
 from ppot_sv.codebook import Codebook, assign_states
 from ppot_sv.datasets import condition_key, corpus_utterances, prepare_waveform
-from ppot_sv.models.phonetic_extractors import FrozenSSLPhoneticExtractor
+from ppot_sv.models.phonetic_extractors import FrozenPhoneOracle, FrozenSSLPhoneticExtractor
 from ppot_sv.models.speaker_extractors import build_speaker_extractor
 from ppot_sv.pooling import utterance_state_record
 from ppot_sv.state_cache import StateStatsWriter, codebook_id
@@ -47,7 +47,10 @@ def main() -> None:
     ssl_layers: dict[str, set] = {}
     for s in stores.values():
         ssl_layers.setdefault(s["ssl"], set()).add((s["layer"], s["cmvn"]))
-    phons = {m: FrozenSSLPhoneticExtractor(m, layer=sorted({l for l, _ in v}), device=device) for m, v in ssl_layers.items()}
+    phons = {
+        m: FrozenPhoneOracle(device=device) if m == "phone_oracle" else FrozenSSLPhoneticExtractor(m, layer=sorted({l for l, _ in v}), device=device)
+        for m, v in ssl_layers.items()
+    }
     backbones = sorted({b for s in stores.values() for b in s["backbones"]})
     spks = {b: build_speaker_extractor(b, device=device) for b in backbones}
     print(f"corpus={args.corpus} utts={len(utts)} durations={[condition_key(d) for d in durs]} stores={list(stores)}", flush=True)
