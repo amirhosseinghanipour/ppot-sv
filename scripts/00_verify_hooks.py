@@ -12,7 +12,8 @@ import yaml
 
 from ppot_sv.datasets import energy_vad, load_wav
 from ppot_sv.models.phonetic_extractors import PHONETIC_MODELS, FrozenSSLPhoneticExtractor
-from ppot_sv.models.speaker_extractors import FrozenSpeechBrainECAPA, FrozenWavLMSV
+from ppot_sv.models.speaker_extractors import FrozenSpeechBrainECAPA, FrozenWavLMSV, build_speaker_extractor
+from ppot_sv.pooling import repool, state_suff_stats, upsample_states
 
 TOL = 1e-5
 
@@ -89,6 +90,30 @@ def check_wavlm_sv(wavs: list[torch.Tensor], device: str) -> bool:
     return ok
 
 
+def check_repool(wavs: list[torch.Tensor], device: str, backbone: str, K: int = 50) -> bool:
+    """Per-state attentive statistics recombined with rho = 1 must reproduce the official embedding."""
+    m = build_speaker_extractor(backbone, device=device)
+    ok = True
+    g = torch.Generator().manual_seed(0)
+    for i, w in enumerate(wavs):
+        pin = m.extract_pooling_inputs(w)
+        off = m.official_embedding(w)
+        T = pin["x"].shape[1]
+        states = upsample_states(torch.randint(0, K, (max(1, T // 2),), generator=g), T).to(pin["x"].device)
+        st = state_suff_stats(pin["x"], pin["alpha"], states, K)
+        dense = {k: torch.zeros(1, K, pin["x"].shape[0], device=pin["x"].device) for k in ("A", "M", "V")}
+        for k in dense:
+            dense[k][0, st["idx"]] = st[k]
+        mean, std = repool(dense["A"], dense["M"], dense["V"], torch.ones(1, K, device=pin["x"].device))
+        emb = F.normalize(m.head(mean, std, pin["n_frames"].reshape(1)), dim=-1)[0]
+        d_glob = float((pin["global_emb"] - off).abs().max())
+        d_rep = float((emb - off).abs().max())
+        passed = d_glob < TOL and d_rep < TOL
+        ok &= passed
+        print(f"[{backbone} repool] wav{i} T={T}  |pooling-inputs-official|={d_glob:.2e}  |state-repool-official|={d_rep:.2e}  {'PASS' if passed else 'FAIL'}")
+    return ok
+
+
 def check_phonetic(wavs: list[torch.Tensor], device: str, model: str, layer: int) -> bool:
     from transformers import AutoModel
 
@@ -113,7 +138,7 @@ def main() -> int:
     ap.add_argument("--config", default="configs/day1_killswitch.yaml")
     ap.add_argument("--wavs", nargs="*", default=None)
     ap.add_argument("--n", type=int, default=5)
-    ap.add_argument("--backbones", nargs="*", default=["ecapa", "wavlm_sv"])
+    ap.add_argument("--backbones", nargs="*", default=["ecapa", "wavlm_sv", "campplus"])
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -133,6 +158,8 @@ def main() -> int:
         results["ecapa"] = check_ecapa(wavs, device)
     if "wavlm_sv" in args.backbones:
         results["wavlm_sv"] = check_wavlm_sv(wavs, device)
+    for b in args.backbones:
+        results[f"{b}_repool"] = check_repool(wavs, device, b)
     results["phonetic"] = check_phonetic(wavs, device, cfg["phonetic"]["model"], cfg["phonetic"]["layer"])
     print("SUMMARY " + "  ".join(f"{k}={'PASS' if v else 'FAIL'}" for k, v in results.items()))
     return 0 if all(results.values()) else 1

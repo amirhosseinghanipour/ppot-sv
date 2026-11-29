@@ -50,7 +50,8 @@ scoring:
   n_min: 2
   n_iters: 300
   batch_size: 2048
-  repool_batch_size: 256
+  repool_batch_size: 512
+  gpu_budget_gb: 4.0
   asnorm_topk: 300
   p_target: 0.01
   n_bootstrap: 1000
@@ -60,8 +61,8 @@ scoring:
     eps: [0.03, 0.05]
     kl_rho: [0.1, 0.5, 1.0]
     speaker_tau: [0.6, 0.8, 1.0, 1.2]
-    crasp_tau_percentile: [2, 5, 10, 25, 50]
+    crasp_tau_percentile: [5, 25, 50]
     crasp_eps: [0.03, 0.1]
-    crasp_beta: [0.5, 0.75, 1.0]
+    crasp_beta: [0.5, 1.0]
     alpha: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0]
     gamma: [0.5, 1.0, 2.0]

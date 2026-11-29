@@ -9,7 +9,7 @@ import torch
 import yaml
 
 from ppot_sv.codebook import Codebook, assign_states
-from ppot_sv.datasets import condition_key, prepare_waveform, read_voxceleb_trials, voxceleb_utterances
+from ppot_sv.datasets import condition_key, corpus_utterances, prepare_waveform
 from ppot_sv.models.phonetic_extractors import FrozenSSLPhoneticExtractor
 from ppot_sv.models.speaker_extractors import build_speaker_extractor
 from ppot_sv.pooling import utterance_state_record
@@ -20,25 +20,17 @@ def stats_root(cfg: dict, corpus: str, backbone: str, cid: str, dur) -> Path:
     return Path(cfg["paths"]["cache"]) / "stats" / corpus / backbone / cid / condition_key(dur)
 
 
-def corpus_utterances(cfg: dict, corpus: str) -> tuple[list[str], Path]:
-    if corpus == "vox1_o":
-        return voxceleb_utterances(read_voxceleb_trials(cfg["paths"]["voxceleb1_trials"])), Path(cfg["paths"]["voxceleb1_wav"])
-    from ppot_sv import datasets
-
-    return getattr(datasets, f"{corpus}_utterances")(cfg)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
-    ap.add_argument("--corpus", default="vox1_o")
     ap.add_argument("--stores", nargs="*", default=None)
     ap.add_argument("--limit", type=int, default=None)
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
     device = "cuda" if torch.cuda.is_available() else "cpu"
     stores = {k: v for k, v in cfg["stores"].items() if args.stores is None or k in args.stores}
-    utts, wav_root = corpus_utterances(cfg, args.corpus)
+    args.corpus = cfg.get("corpus", "vox1_o")
+    utts, resolve = corpus_utterances(cfg)
     utts = utts[: args.limit]
 
     books = {}
@@ -77,7 +69,7 @@ def main() -> None:
         need_spk = {b for _, b, _ in jobs}
         t0 = time.time()
         for i, u in enumerate(utts):
-            w = prepare_waveform(wav_root / u, d, u, vad=cfg["data"]["vad"], mode=cfg["data"]["crop_mode"])
+            w = prepare_waveform(resolve(u), d, u, vad=cfg["data"]["vad"], mode=cfg["data"]["crop_mode"])
             zs = {m: phons[m].extract_all(w, (False, True)) for m in need_ssl}
             pins = {b: spks[b].extract_pooling_inputs(w) for b in need_spk}
             states_cache = {}

@@ -19,7 +19,7 @@ import torch.nn.functional as F
 import yaml
 
 from ppot_sv.codebook import Codebook, leakage_gap
-from ppot_sv.datasets import condition_key, read_voxceleb_trials, speaker_disjoint_split
+from ppot_sv.datasets import condition_key, corpus_trial_lists
 from ppot_sv.metrics import compute_eer, compute_min_dcf, paired_bootstrap, score_diagnostics
 from ppot_sv.models.speaker_extractors import build_speaker_extractor
 from ppot_sv.ot_solvers import dustbin_pot_batched, score_trials
@@ -28,38 +28,52 @@ from ppot_sv.state_cache import StateStatsCache, codebook_id
 
 
 class DeviceStats:
-    """GPU-resident sparse rows of a StateStatsCache with segment re-pooling."""
+    """Sparse rows of a StateStatsCache (on GPU if they fit the budget, else CPU) with segment re-pooling.
 
-    def __init__(self, c: StateStatsCache, device: str, need_v: bool = True):
+    Each call gathers the rows of the unique utterances in the batch once and expands them per trial."""
+
+    def __init__(self, c: StateStatsCache, device: str, gpu_budget_gb: float = 4.0):
         self.c, self.device = c, device
-        self.A = c.rows["A"].to(device)
-        self.M = c.rows["M"].to(device)
-        self.V = c.rows["V"].to(device) if need_v else None
-        self.start = c.start.to(device)
-        self.length = c.length.to(device)
-        self.row_state = c.row_state.to(device)
+        nbytes = sum(v.numel() * v.element_size() for v in c.rows.values())
+        self.store = device if nbytes / 1e9 <= gpu_budget_gb else "cpu"
+        self.rows = {k: (v.to(self.store) if self.store != "cpu" else v.pin_memory() if device != "cpu" else v) for k, v in c.rows.items()}
+        self.start, self.length, self.row_state = c.start, c.length, c.row_state
         self.n_frames = c.n_frames.to(device)
 
-    def rows_of(self, u: torch.Tensor):
-        ln = self.length[u]
-        rep = torch.repeat_interleave(torch.arange(len(u), device=self.device), ln)
+    def _block(self, uu: torch.Tensor):
+        """Rows of unique utterances uu (CPU long) -> dict of [R, C] fp32 on device, row->utt-slot, row->state."""
+        ln = self.length[uu]
+        slot = torch.repeat_interleave(torch.arange(len(uu)), ln)
         off = torch.cumsum(ln, 0) - ln
-        pos = torch.arange(int(ln.sum()), device=self.device) - torch.repeat_interleave(off, ln)
-        return rep, torch.repeat_interleave(self.start[u], ln) + pos
+        pos = torch.arange(int(ln.sum())) - torch.repeat_interleave(off, ln)
+        rows = torch.repeat_interleave(self.start[uu], ln) + pos
+        idx = rows.to(self.store) if self.store != "cpu" else rows
+        blk = {k: v[idx].to(self.device, non_blocking=True).float() for k, v in self.rows.items()}
+        return blk, slot.to(self.device), self.row_state[rows].to(self.device), ln, off
+
+    def rows_of(self, u: torch.Tensor):
+        """For trial-side utterances u: block rows and trial index per expanded row."""
+        u = u.cpu()
+        uu, inv = torch.unique(u, return_inverse=True)
+        blk, slot, state, ln, off = self._block(uu)
+        lt = ln[inv]
+        rep = torch.repeat_interleave(torch.arange(len(u)), lt)
+        pos = torch.arange(int(lt.sum())) - torch.repeat_interleave(torch.cumsum(lt, 0) - lt, lt)
+        brow = (torch.repeat_interleave(off[inv], lt) + pos).to(self.device)
+        return blk, brow, rep.to(self.device), state[brow]
 
     def repool(self, u: torch.Tensor, rho: torch.Tensor | None, std_mode: str = "reweighted"):
-        """u [B] utterance ids (device), rho [B, K] or None (=1). Returns mean, std [B, C]."""
-        rep, rows = self.rows_of(u)
-        A = self.A[rows].float()
-        M = self.M[rows].float()
-        r = torch.ones(len(rows), device=self.device) if rho is None else rho[rep, self.row_state[rows]]
+        """u [B] utterance ids, rho [B, K] or None (=1). Returns mean, std [B, C] on device."""
+        blk, brow, rep, state = self.rows_of(u)
+        A, M, V = blk["A"][brow], blk["M"][brow], blk["V"][brow]
+        r = torch.ones(len(brow), device=self.device) if rho is None else rho[rep, state]
         B, C = len(u), A.shape[1]
 
         def pool(rw):
             w = rw.unsqueeze(1) * A
             Z = torch.zeros(B, C, device=self.device).index_add_(0, rep, w).clamp_min(1e-30)
             mean = torch.zeros(B, C, device=self.device).index_add_(0, rep, w * M) / Z
-            var = torch.zeros(B, C, device=self.device).index_add_(0, rep, w * (self.V[rows].float() + (M - mean[rep]) ** 2)) / Z
+            var = torch.zeros(B, C, device=self.device).index_add_(0, rep, w * (V + (M - mean[rep]) ** 2)) / Z
             return mean, var.clamp_min(1e-12).sqrt()
 
         mean, std = pool(r)
@@ -75,14 +89,15 @@ def state_prototypes(ds: DeviceStats, head, bs: int = 64) -> tuple[torch.Tensor,
     U, K = len(c.utts), c.K
     P, G = None, []
     for b in range(0, U, bs):
-        u = torch.arange(b, min(U, b + bs), device=ds.device)
+        u = torch.arange(b, min(U, b + bs))
         mean, std = ds.repool(u, None)
-        G.append(F.normalize(head(mean, std, ds.n_frames[u]), dim=-1).cpu())
-        rep, rows = ds.rows_of(u)
-        e = head(ds.M[rows].float(), std[rep], ds.n_frames[u][rep])
+        nf = ds.n_frames[u.to(ds.device)]
+        G.append(F.normalize(head(mean, std, nf), dim=-1).cpu())
+        blk, brow, rep, state = ds.rows_of(u)
+        e = head(blk["M"][brow], std[rep], nf[rep])
         if P is None:
             P = torch.zeros(U, K, e.shape[1])
-        P[(rep + b).cpu(), ds.row_state[rows].cpu()] = e.float().cpu()
+        P[(rep.cpu() + b), state.cpu()] = e.float().cpu()
     return P, torch.cat(G)
 
 
@@ -92,7 +107,10 @@ def center_normalize(P: torch.Tensor, occ_mask: torch.Tensor, mu: torch.Tensor |
 
 
 class Trials:
+    """Trials sorted by (enroll, test) so that re-pooling batches share utterances."""
+
     def __init__(self, trials, E: StateStatsCache, T: StateStatsCache):
+        trials = sorted(trials, key=lambda t: (E.index[t.enroll], T.index[t.test]))
         self.labels = np.array([t.label for t in trials], dtype=np.int64)
         self.ie = torch.tensor([E.index[t.enroll] for t in trials])
         self.it = torch.tensor([T.index[t.test] for t in trials])
@@ -104,8 +122,8 @@ class Evaluator:
         self.sc = cfg["scoring"]
         self.spk = build_speaker_extractor(backbone, device=device)
         self.head = self.spk.head
-        self.dE = DeviceStats(E, device)
-        self.dT = self.dE if T is E else DeviceStats(T, device)
+        self.dE = DeviceStats(E, device, self.sc.get("gpu_budget_gb", 4.0))
+        self.dT = self.dE if T is E else DeviceStats(T, device, self.sc.get("gpu_budget_gb", 4.0))
         self.C = cb.C_phon.float().to(device)
         self.Call = cb.C_phon.flatten().numpy()
         t0 = time.time()
@@ -151,9 +169,9 @@ class Evaluator:
         S, O = [], []
         bs = self.sc["repool_batch_size"]
         for b in range(0, len(ts.ie), bs):
-            e = ts.ie[b : b + bs].to(self.device)
-            t = ts.it[b : b + bs].to(self.device)
-            me, mt = self.E.occupancy_all[e.cpu()].to(self.device), self.T.occupancy_all[t.cpu()].to(self.device)
+            e = ts.ie[b : b + bs]
+            t = ts.it[b : b + bs]
+            me, mt = self.E.occupancy_all[e].to(self.device), self.T.occupancy_all[t].to(self.device)
             if plan == "dustbin":
                 g, om = dustbin_pot_batched(self.C, me, mt, tau=self.tau(tau_percentile), eps=eps, n_iters=self.sc["n_iters"])
                 re, rt = plan_state_weights(g, me, mt)
@@ -167,8 +185,8 @@ class Evaluator:
             rt = (1 - beta) + beta * rt
             mu_e, sd_e = self.dE.repool(e, re, std_mode)
             mu_t, sd_t = self.dT.repool(t, rt, std_mode)
-            ee = F.normalize(self.head(mu_e, sd_e, self.dE.n_frames[e]), dim=-1)
-            et = F.normalize(self.head(mu_t, sd_t, self.dT.n_frames[t]), dim=-1)
+            ee = F.normalize(self.head(mu_e, sd_e, self.dE.n_frames[e.to(self.device)]), dim=-1)
+            et = F.normalize(self.head(mu_t, sd_t, self.dT.n_frames[t.to(self.device)]), dim=-1)
             s = (ee * et).sum(1)
             if asnorm:
                 s = self._asnorm(s, ee, et)
@@ -329,9 +347,10 @@ def main() -> None:
     st = cfg["stores"][args.store]
     cid = codebook_id(st["ssl"], st["layer"], st["cmvn"], st["K"])
     cb = Codebook.load(Path(cfg["paths"]["cache"]) / "codebooks" / f"{cid}.safetensors")
-    trials = read_voxceleb_trials(cfg["paths"]["voxceleb1_trials"])
-    dev_t, test_t, dev_spk = speaker_disjoint_split(trials, cfg["data"]["dev_frac"], cfg["seed"], cfg["data"]["n_dev_target"], cfg["data"]["n_dev_nontarget"])
-    print(f"codebook={cid} dev speakers={dev_spk} dev={len(dev_t)} test={len(test_t)}", flush=True)
+    corpus = cfg.get("corpus", "vox1_o")
+    lists, _ = corpus_trial_lists(cfg)
+    for name, (dv, ts, spk) in lists.items():
+        print(f"codebook={cid} corpus={corpus} list={name} dev speakers={len(spk)} dev={len(dv)} test={len(ts)}", flush=True)
     tag = args.tag or f"{cfg['tag']}_{args.store}"
     out_dir = Path(cfg["paths"]["results"]) / tag
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -346,10 +365,11 @@ def main() -> None:
         for cond in conds:
             for dkey in (condition_key(cond["enroll"]), condition_key(cond["test"])):
                 if dkey not in loaded:
-                    loaded[dkey] = StateStatsCache(Path(cfg["paths"]["cache"]) / "stats" / "vox1_o" / b / cid / dkey, n_min=cfg["scoring"]["n_min"])
+                    loaded[dkey] = StateStatsCache(Path(cfg["paths"]["cache"]) / "stats" / corpus / b / cid / dkey, n_min=cfg["scoring"]["n_min"])
             E, T = loaded[condition_key(cond["enroll"])], loaded[condition_key(cond["test"])]
             print(f"\n--- {b} {cond['name']} ---", flush=True)
             ev = Evaluator(cfg, E, T, cb, b, device, cohort)
+            dev_t, test_t, _ = lists[cond.get("list", "official")]
             res = run_condition(ev, Trials(dev_t, E, T), Trials(test_t, E, T), cfg)
             res["recon_cos_min"] = ev.recon_cos
             print_table(f"{b} {cond['name']}", res)
