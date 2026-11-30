@@ -313,15 +313,27 @@ def read_cnceleb_eval(root: str | Path) -> tuple[list[Trial], dict[str, Path]]:
     return trials, paths
 
 
-def cnceleb_split(trials: list[Trial], dev_frac: float = 0.1, seed: int = 0) -> tuple[list[Trial], list[Trial], list[str]]:
+def cnceleb_split(
+    trials: list[Trial], dev_frac: float = 0.1, seed: int = 0, max_nontarget: int | None = None
+) -> tuple[list[Trial], list[Trial], list[str]]:
     """Speaker-disjoint split of the official list: dev = trials whose enrollment and test speakers are both
-    dev speakers; test = trials with neither speaker in dev."""
+    dev speakers; test = trials with neither speaker in dev. With max_nontarget, every target trial is kept
+    and a seeded random subset of non-target trials is drawn (for both splits)."""
     spks = sorted({speaker_of(t.enroll) for t in trials})
     rng = random.Random(seed)
     dev_spk = sorted(rng.sample(spks, max(2, int(round(dev_frac * len(spks))))))
     d = set(dev_spk)
     dev = [t for t in trials if speaker_of(t.enroll) in d and speaker_of(t.test) in d]
     test = [t for t in trials if speaker_of(t.enroll) not in d and speaker_of(t.test) not in d]
+    if max_nontarget:
+        out = []
+        for part in (dev, test):
+            tar = [t for t in part if t.label == 1]
+            non = [t for t in part if t.label == 0]
+            if len(non) > max_nontarget:
+                non = rng.sample(non, max_nontarget)
+            out.append(sorted(tar + non, key=lambda t: (t.enroll, t.test)))
+        dev, test = out
     return dev, test, dev_spk
 
 
@@ -342,7 +354,7 @@ def corpus_trial_lists(cfg: dict) -> tuple[dict[str, tuple[list[Trial], list[Tri
         return {k: (v["dev"], v["test"], v["dev_speakers"]) for k, v in lists.items()}, lambda u: corp[u][0]
     if corpus == "cnceleb":
         trials, paths = read_cnceleb_eval(cfg["paths"]["cnceleb"])
-        dev, test, spk = cnceleb_split(trials, d["dev_frac"], cfg["seed"])
+        dev, test, spk = cnceleb_split(trials, d["dev_frac"], cfg["seed"], d.get("max_nontarget"))
         return {"official": (dev, test, spk)}, lambda u: paths[u]
     raise ValueError(f"unknown corpus {corpus}")
 
@@ -351,3 +363,12 @@ def corpus_utterances(cfg: dict) -> tuple[list[str], callable]:
     lists, resolve = corpus_trial_lists(cfg)
     utts = sorted({u for dev, test, _ in lists.values() for t in dev + test for u in (t.enroll, t.test)})
     return utts, resolve
+
+
+def condition_utterances(cond: dict, lists: dict) -> dict[str, set[str]]:
+    """Utterances needed per cached duration key for one evaluation condition."""
+    dev, test, _ = lists[cond.get("list", "official")]
+    need: dict[str, set[str]] = {}
+    need.setdefault(condition_key(cond["enroll"]), set()).update(t.enroll for t in dev + test)
+    need.setdefault(condition_key(cond["test"]), set()).update(t.test for t in dev + test)
+    return need

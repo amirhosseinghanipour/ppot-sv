@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 STATS = ("A", "M", "V")
 
@@ -63,30 +63,49 @@ class StateStatsWriter:
 
 
 class StateStatsCache:
-    """Loads all shards into CPU memory; `batch` returns dense [B, K, C] statistics."""
+    """Loads shards (optionally only the utterances in `keep`) into CPU memory one shard at a time into
+    preallocated buffers; `batch` returns dense [B, K, C] statistics."""
 
-    def __init__(self, root: str | Path, n_min: int = 1):
+    def __init__(self, root: str | Path, n_min: int = 1, keep: set[str] | None = None):
         self.root = Path(root)
         idx = json.loads((self.root / "index.json").read_text())
         self.K, self.meta, self.stats = idx["K"], idx["meta"], tuple(idx["stats"])
-        parts = [load_file(str(self.root / f"shard_{i:04d}.safetensors")) for i in range(idx["n_shards"])]
+        files = [self.root / f"shard_{i:04d}.safetensors" for i in range(idx["n_shards"])]
         self.utts: list[str] = []
-        for i in range(idx["n_shards"]):
-            with safe_open(str(self.root / f"shard_{i:04d}.safetensors"), framework="pt") as f:
-                self.utts += json.loads(f.metadata()["utts"])
+        sels, lens, geo = [], [], []
+        for p in files:
+            with safe_open(str(p), framework="pt") as f:
+                utts = json.loads(f.metadata()["utts"])
+                off = f.get_tensor("row_offsets")
+                sel = torch.tensor([i for i, u in enumerate(utts) if keep is None or u in keep], dtype=torch.long)
+                ln = off[1:] - off[:-1]
+                mask = torch.zeros(len(utts), dtype=torch.bool)
+                mask[sel] = True
+                rmask = torch.repeat_interleave(mask, ln)
+                sels.append((sel, rmask))
+                lens.append(ln[sel])
+                self.utts += [utts[i] for i in sel.tolist()]
+                geo.append((f.get_tensor("row_state")[rmask], f.get_tensor("row_count")[rmask], f.get_tensor("global_emb")[sel], f.get_tensor("n_frames")[sel]))
         self.index = {u: i for i, u in enumerate(self.utts)}
-        offs, base = [], 0
-        for p in parts:
-            o = p["row_offsets"]
-            offs.append(o[:-1] + base)
-            base += int(o[-1])
-        self.start = torch.cat(offs)
-        self.length = torch.cat([p["row_offsets"][1:] - p["row_offsets"][:-1] for p in parts])
-        self.row_state = torch.cat([p["row_state"] for p in parts]).long()
-        self.row_count = torch.cat([p["row_count"] for p in parts]).float()
-        self.rows = {s: torch.cat([p[s] for p in parts]) for s in self.stats}
-        self.global_emb = torch.cat([p["global_emb"] for p in parts])
-        self.n_frames = torch.cat([p["n_frames"] for p in parts])
+        self.length = torch.cat(lens)
+        self.start = torch.cumsum(self.length, 0) - self.length
+        self.row_state = torch.cat([g[0] for g in geo]).long()
+        self.row_count = torch.cat([g[1] for g in geo]).float()
+        self.global_emb = torch.cat([g[2] for g in geo])
+        self.n_frames = torch.cat([g[3] for g in geo])
+        self.rows: dict[str, torch.Tensor] = {}
+        at = 0
+        for p, (sel, rmask) in zip(files, sels):
+            n = int(rmask.sum())
+            if n == 0:
+                continue
+            with safe_open(str(p), framework="pt") as f:
+                for s in self.stats:
+                    t = f.get_tensor(s)
+                    if s not in self.rows:
+                        self.rows[s] = torch.empty(len(self.row_state), t.shape[1], dtype=t.dtype)
+                    self.rows[s][at : at + n] = t if n == len(t) else t[rmask]
+            at += n
         self.row_utt = torch.repeat_interleave(torch.arange(len(self.utts)), self.length)
         counts = torch.zeros(len(self.utts), self.K)
         counts[self.row_utt, self.row_state] = self.row_count

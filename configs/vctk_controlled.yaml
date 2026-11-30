@@ -47,7 +47,6 @@ stores:
 
 conditions:
   - {name: shared_text_full, list: shared_text, enroll: null, test: null}
-  - {name: overlap_text_full, list: overlap_text, enroll: null, test: null}
   - {name: disjoint_text_full, list: disjoint_text, enroll: null, test: null}
   - {name: disjoint_text_1.5s, list: disjoint_text, enroll: null, test: 1.5}
   - {name: disjoint_text_1.0s, list: disjoint_text, enroll: null, test: 1.0}

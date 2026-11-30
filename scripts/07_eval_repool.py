@@ -8,6 +8,7 @@ All hyper-parameters are selected on the speaker-disjoint dev split only.
 from __future__ import annotations
 
 import argparse
+import gc
 import itertools
 import json
 import time
@@ -19,7 +20,7 @@ import torch.nn.functional as F
 import yaml
 
 from ppot_sv.codebook import Codebook, leakage_gap
-from ppot_sv.datasets import condition_key, corpus_trial_lists
+from ppot_sv.datasets import condition_key, condition_utterances, corpus_trial_lists
 from ppot_sv.metrics import compute_eer, compute_min_dcf, paired_bootstrap, score_diagnostics
 from ppot_sv.models.speaker_extractors import build_speaker_extractor
 from ppot_sv.ot_solvers import dustbin_pot_batched, score_trials
@@ -36,7 +37,7 @@ class DeviceStats:
         self.c, self.device = c, device
         nbytes = sum(v.numel() * v.element_size() for v in c.rows.values())
         self.store = device if nbytes / 1e9 <= gpu_budget_gb else "cpu"
-        self.rows = {k: (v.to(self.store) if self.store != "cpu" else v.pin_memory() if device != "cpu" else v) for k, v in c.rows.items()}
+        self.rows = {k: (v.to(self.store) if self.store != "cpu" else v) for k, v in c.rows.items()}
         self.start, self.length, self.row_state = c.start, c.length, c.row_state
         self.n_frames = c.n_frames.to(device)
 
@@ -367,12 +368,13 @@ def main() -> None:
         cp = Path(cfg["paths"]["cache"]) / "cohort" / f"{b}.pt"
         if cp.exists():
             cohort = torch.load(cp)
-        loaded: dict[str, StateStatsCache] = {}
         for cond in conds_b:
-            for dkey in (condition_key(cond["enroll"]), condition_key(cond["test"])):
-                if dkey not in loaded:
-                    loaded[dkey] = StateStatsCache(Path(cfg["paths"]["cache"]) / "stats" / corpus / b / cid / dkey, n_min=cfg["scoring"]["n_min"])
-            E, T = loaded[condition_key(cond["enroll"])], loaded[condition_key(cond["test"])]
+            root = Path(cfg["paths"]["cache"]) / "stats" / corpus / b / cid
+            caches = {
+                k: StateStatsCache(root / k, n_min=cfg["scoring"]["n_min"], keep=u)
+                for k, u in condition_utterances(cond, lists).items()
+            }
+            E, T = caches[condition_key(cond["enroll"])], caches[condition_key(cond["test"])]
             print(f"\n--- {b} {cond['name']} ---", flush=True)
             ev = Evaluator(cfg, E, T, cb, b, device, cohort)
             dev_t, test_t, _ = lists[cond.get("list", "official")]
@@ -386,11 +388,9 @@ def main() -> None:
             )
             summary[f"{b}/{cond['name']}"] = {k: v for k, v in res.items() if not k.startswith("_")}
             (out_dir / "results.json").write_text(json.dumps(summary, indent=2, default=float))
-            del ev
+            del ev, caches, E, T, res
+            gc.collect()
             torch.cuda.empty_cache()
-            for dkey in list(loaded):
-                if dkey not in {condition_key(c["enroll"]) for c in conds_b[conds_b.index(cond) + 1 :]} | {condition_key(c["test"]) for c in conds_b[conds_b.index(cond) + 1 :]}:
-                    del loaded[dkey]
     print(f"\nwrote {out_dir / 'results.json'}")
 
 
