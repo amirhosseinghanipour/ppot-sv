@@ -308,7 +308,7 @@ def read_cnceleb_eval(root: str | Path) -> tuple[list[Trial], dict[str, Path]]:
         paths[e_key] = root / "eval" / "enroll" / f"{enr}.flac"
         t_name = Path(tst).name
         t_key = f"{t_name.split('-')[0]}/{Path(t_name).stem}"
-        paths[t_key] = root / "eval" / "test" / t_name
+        paths[t_key] = root / "eval" / "test" / f"{Path(t_name).stem}.flac"
         trials.append(Trial(lab, e_key, t_key))
     return trials, paths
 
