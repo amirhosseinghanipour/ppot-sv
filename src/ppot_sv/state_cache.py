@@ -66,10 +66,10 @@ class StateStatsCache:
     """Loads shards (optionally only the utterances in `keep`) into CPU memory one shard at a time into
     preallocated buffers; `batch` returns dense [B, K, C] statistics."""
 
-    def __init__(self, root: str | Path, n_min: int = 1, keep: set[str] | None = None):
+    def __init__(self, root: str | Path, n_min: int = 1, keep: set[str] | None = None, stats: tuple[str, ...] | None = None):
         self.root = Path(root)
         idx = json.loads((self.root / "index.json").read_text())
-        self.K, self.meta, self.stats = idx["K"], idx["meta"], tuple(idx["stats"])
+        self.K, self.meta, self.stats = idx["K"], idx["meta"], tuple(idx["stats"]) if stats is None else tuple(stats)
         files = [self.root / f"shard_{i:04d}.safetensors" for i in range(idx["n_shards"])]
         self.utts: list[str] = []
         sels, lens, geo = [], [], []
@@ -112,7 +112,7 @@ class StateStatsCache:
         self.counts = counts
         self.occupancy_all = counts / counts.sum(1, keepdim=True).clamp_min(1)
         self.set_n_min(n_min)
-        self.dim = self.rows["M"].shape[1]
+        self.dim = self.rows["M"].shape[1] if "M" in self.rows else None
 
     def set_n_min(self, n_min: int) -> None:
         c = torch.where(self.counts >= n_min, self.counts, torch.zeros_like(self.counts))

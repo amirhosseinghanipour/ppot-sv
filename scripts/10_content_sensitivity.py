@@ -17,7 +17,7 @@ import yaml
 from scipy.stats import rankdata, spearmanr
 
 from ppot_sv.codebook import Codebook
-from ppot_sv.datasets import condition_key, read_voxceleb_trials, speaker_disjoint_split
+from ppot_sv.datasets import condition_key, condition_utterances, corpus_trial_lists
 from ppot_sv.metrics import compute_eer, compute_min_dcf
 from ppot_sv.ot_solvers import balanced_ot_batched
 from ppot_sv.state_cache import StateStatsCache, codebook_id
@@ -57,20 +57,18 @@ def main() -> None:
     st = cfg["stores"][args.store]
     cid = codebook_id(st["ssl"], st["layer"], st["cmvn"], st["K"])
     cb = Codebook.load(Path(cfg["paths"]["cache"]) / "codebooks" / f"{cid}.safetensors")
-    trials = read_voxceleb_trials(cfg["paths"]["voxceleb1_trials"])
-    _, test_t, _ = speaker_disjoint_split(trials, cfg["data"]["dev_frac"], cfg["seed"], cfg["data"]["n_dev_target"], cfg["data"]["n_dev_nontarget"])
+    corpus = cfg.get("corpus", "vox1_o")
+    lists, _ = corpus_trial_lists(cfg)
     out = {}
     for b in args.backbones or st["backbones"]:
-        caches = {}
         for cond in cfg["conditions"]:
             f = Path(args.scores) / f"scores_{b}_{cond['name']}.npz"
             if not f.exists():
                 continue
-            for d in (cond["enroll"], cond["test"]):
-                k = condition_key(d)
-                if k not in caches:
-                    caches[k] = StateStatsCache(Path(cfg["paths"]["cache"]) / "stats" / "vox1_o" / b / cid / k)
+            root = Path(cfg["paths"]["cache"]) / "stats" / corpus / b / cid
+            caches = {k: StateStatsCache(root / k, keep=u, stats=()) for k, u in condition_utterances(cond, lists).items()}
             E, T = caches[condition_key(cond["enroll"])], caches[condition_key(cond["test"])]
+            test_t = lists[cond.get("list", "official")][1]
             tr = sorted(test_t, key=lambda t: (E.index[t.enroll], T.index[t.test]))
             ie = torch.tensor([E.index[t.enroll] for t in tr])
             it = torch.tensor([T.index[t.test] for t in tr])
