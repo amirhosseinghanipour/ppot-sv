@@ -1,0 +1,74 @@
+tag: vctk
+corpus: vctk
+seed: 0
+
+paths:
+  librispeech: data/LibriSpeech/train-clean-100
+  voxceleb1_wav: data/voxceleb1/wav
+  voxceleb1_trials: data/voxceleb1/veri_test2.txt
+  vctk: /mnt/cold/v1ll3n/datasets/vctk-0.92
+  cache: /mnt/cold/v1ll3n/ppot-cache
+  results: results
+
+backbones: [ecapa, wavlm_sv, campplus]
+
+ssl:
+  - {model: hubert_large, layer: 6, cmvn: true}
+  - {model: hubert_large, layer: 9, cmvn: true}
+  - {model: hubert_large, layer: 9, cmvn: false}
+  - {model: hubert_large, layer: 12, cmvn: true}
+  - {model: hubert_large, layer: 15, cmvn: true}
+  - {model: hubert_large, layer: 18, cmvn: true}
+  - {model: mhubert_147, layer: 9, cmvn: true}
+  - {model: wavlm_large, layer: 12, cmvn: true}
+
+codebook:
+  K: [25, 50, 100, 200]
+  n_background: 2000
+  max_frames_per_utt: 400
+  n_iter: 50
+
+data:
+  vad: true
+  crop_mode: random
+  dev_frac: 0.1
+  n_test_per_class: 5000
+  n_dev_per_class: 2000
+
+stores:
+  main:
+    {ssl: hubert_large, layer: 9, cmvn: true, K: 100, backbones: [ecapa, wavlm_sv, campplus], durations: [null, 1.0, 1.5]}
+  k50:
+    {ssl: hubert_large, layer: 9, cmvn: true, K: 50, backbones: [ecapa], durations: [null, 1.0, 1.5]}
+  k200:
+    {ssl: hubert_large, layer: 9, cmvn: true, K: 200, backbones: [ecapa], durations: [null, 1.0, 1.5]}
+  oracle:
+    {ssl: phone_oracle, layer: 0, cmvn: true, K: 388, backbones: [ecapa], durations: [null, 1.0, 1.5]}
+
+conditions:
+  - {name: shared_text_full, list: shared_text, enroll: null, test: null}
+  - {name: disjoint_text_full, list: disjoint_text, enroll: null, test: null}
+  - {name: disjoint_text_1.5s, list: disjoint_text, enroll: null, test: 1.5}
+  - {name: disjoint_text_1.0s, list: disjoint_text, enroll: null, test: 1.0}
+  - {name: shared_text_1.5s, list: shared_text, enroll: null, test: 1.5}
+
+scoring:
+  n_min: 2
+  n_iters: 300
+  batch_size: 512
+  repool_batch_size: 512
+  gpu_budget_gb: 4.0
+  asnorm_topk: 300
+  p_target: 0.01
+  n_bootstrap: 1000
+  crasp_default: {tau_percentile: 25, eps: 0.05, beta: 1.0}
+  grid:
+    tau_percentile: [2, 5, 10, 25, 40, 50]
+    eps: [0.03, 0.05]
+    kl_rho: [0.1, 0.5, 1.0]
+    speaker_tau: [0.6, 0.8, 1.0, 1.2]
+    crasp_tau_percentile: [5, 25, 50]
+    crasp_eps: [0.03, 0.1]
+    crasp_beta: [0.5, 1.0]
+    alpha: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0]
+    gamma: [0.5, 1.0, 2.0]
