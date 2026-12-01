@@ -102,9 +102,14 @@ def state_prototypes(ds: DeviceStats, head, bs: int = 64) -> tuple[torch.Tensor,
     return P, torch.cat(G)
 
 
-def center_normalize(P: torch.Tensor, occ_mask: torch.Tensor, mu: torch.Tensor | None) -> torch.Tensor:
-    X = P if mu is None else P - (mu.unsqueeze(0) if mu.dim() == 2 else mu.view(1, 1, -1))
-    return (F.normalize(X, dim=-1) * occ_mask.unsqueeze(-1)).half()
+def center_normalize(P: torch.Tensor, occ_mask: torch.Tensor, mu: torch.Tensor | None, bs: int = 256) -> torch.Tensor:
+    """Centered, L2-normalized fp16 prototypes, computed in utterance chunks to bound peak memory."""
+    out = torch.empty(P.shape, dtype=torch.float16)
+    m = None if mu is None else (mu.unsqueeze(0) if mu.dim() == 2 else mu.view(1, 1, -1))
+    for b in range(0, len(P), bs):
+        X = P[b : b + bs] if m is None else P[b : b + bs] - m
+        out[b : b + bs] = (F.normalize(X, dim=-1) * occ_mask[b : b + bs].unsqueeze(-1)).half()
+    return out
 
 
 class Trials:
@@ -128,16 +133,21 @@ class Evaluator:
         self.C = cb.C_phon.float().to(device)
         self.Call = cb.C_phon.flatten().numpy()
         t0 = time.time()
-        PE, GE = state_prototypes(self.dE, self.head)
-        PT, GT = (PE, GE) if T is E else state_prototypes(self.dT, self.head)
-        self.recon_cos = (float((GE * E.global_emb).sum(1).min()), float((GT * T.global_emb).sum(1).min()))
-        mE, mT = (E.occupancy > 0).float(), (T.occupancy > 0).float()
-        mu_s, mu_g = cb.tensors[f"mu_state_{backbone}"].float(), cb.tensors[f"mu_global_{backbone}"].float()
-        self.P = {
-            "uncentered": (center_normalize(PE, mE, None), center_normalize(PT, mT, None)),
-            "global": (center_normalize(PE, mE, mu_g), center_normalize(PT, mT, mu_g)),
-            "state": (center_normalize(PE, mE, mu_s), center_normalize(PT, mT, mu_s)),
+        mus = {
+            "uncentered": None,
+            "global": cb.tensors[f"mu_global_{backbone}"].float(),
+            "state": cb.tensors[f"mu_state_{backbone}"].float(),
         }
+
+        def side(ds, c):
+            P, G = state_prototypes(ds, self.head)
+            mask = (c.occupancy > 0).float()
+            return {k: center_normalize(P, mask, mu) for k, mu in mus.items()}, G
+
+        pe, GE = side(self.dE, E)
+        pt, GT = (pe, GE) if T is E else side(self.dT, T)
+        self.recon_cos = (float((GE * E.global_emb).sum(1).min()), float((GT * T.global_emb).sum(1).min()))
+        self.P = {k: (pe[k], pt[k]) for k in mus}
         self.cohort = None if cohort is None else F.normalize(cohort.float(), dim=-1).to(device)
         print(f"  prototypes built in {time.time() - t0:.0f}s; min cos(recomposed, official) E={self.recon_cos[0]:.6f} T={self.recon_cos[1]:.6f}", flush=True)
 
